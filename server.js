@@ -17,21 +17,33 @@ app.use(express.json({ limit: '10mb' }));
 // Health check
 app.get('/', (req, res) => {
   // "research: true" tells the app this proxy can run live, verifiable web research
-  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true });
+  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 2 });
 });
 
-// ── Live research ────────────────────────────────────────────────────────────
-// Runs Claude with Anthropic's web search tool, restricted to the approved
-// outlets. Long research turns can pause (stop_reason "pause_turn"); each paused
-// piece is sent back in order until Claude finishes. Progress events and a
-// heartbeat keep the browser connection alive the whole time. The final event
-// carries the edition text plus every URL the searches actually returned, so
-// the app can verify each footnote against real search results.
+// ── Live research (v2: parallel research, then write) ─────────────────────────
+// Stage 1: each category is researched at the same time in its own small run
+//          with Anthropic's web search (approved outlets only). Each returns short
+//          notes: headline, exact URL, date, key facts. Hard time cap on the stage.
+// Stage 2: one run with no tools writes the edition from those notes only.
+// Progress events + a heartbeat keep the browser connection alive. The final
+// event carries every URL the searches returned so the app can verify footnotes.
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const RESEARCH_STAGE_MS = parseInt(process.env.FFF_RESEARCH_STAGE_MS, 10) || 210000;   // stage 1 cap: 3.5 min
+const RESEARCH_CALL_MS = 150000;    // one research run
+const WRITE_CALL_MS = 210000;       // stage 2 cap: 3.5 min
 
-async function callAnthropic(body, send, fetchImpl) {
+function anySignal(signals) {
+  const list = signals.filter(Boolean);
+  if (AbortSignal.any) return AbortSignal.any(list);
+  const c = new AbortController();
+  list.forEach((s) => { if (s.aborted) c.abort(s.reason); else s.addEventListener('abort', () => c.abort(s.reason), { once: true }); });
+  return c.signal;
+}
+
+async function callAnthropic(body, send, fetchImpl, timeoutMs, stopSignal) {
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (stopSignal && stopSignal.aborted) throw new Error('Stopped: time limit reached');
     const r = await fetchImpl(ANTHROPIC_URL, {
       method: 'POST',
       headers: {
@@ -40,7 +52,7 @@ async function callAnthropic(body, send, fetchImpl) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(300000),
+      signal: anySignal([AbortSignal.timeout(timeoutMs || 300000), stopSignal]),
     });
     const raw = await r.text();
     let data;
@@ -53,68 +65,150 @@ async function callAnthropic(body, send, fetchImpl) {
       e.status = r.status;
       throw e;
     }
-    const wait = Math.min(60, parseInt((r.headers && r.headers.get && r.headers.get('retry-after')) || '0', 10) || 20 * (attempt + 1));
+    const wait = Math.min(30, parseInt((r.headers && r.headers.get && r.headers.get('retry-after')) || '0', 10) || 10 * (attempt + 1));
     send('progress', { message: 'The AI service is busy. Retrying in ' + wait + ' sec...' });
     await sleep(wait * 1000);
   }
 }
 
+function extractJson(text) {
+  const a = text.indexOf('{');
+  const b = text.lastIndexOf('}');
+  if (a < 0 || b < a) return null;
+  const s = text.slice(a, b + 1);
+  try { return JSON.parse(s); } catch (e) { }
+  try { return JSON.parse(s.replace(/,(\s*[}\]])/g, '$1')); } catch (e) { return null; }
+}
+
+function urlKey(u) {
+  try {
+    const x = new URL(String(u || '').trim());
+    return x.hostname.toLowerCase().replace(/^www\./, '') + x.pathname.replace(/\/+$/, '');
+  } catch (e) { return null; }
+}
+
+// Research one category; adds everything the searches return to `found`
+async function researchCategory(prompt, params, tool, found, send, fetchImpl, stopSignal) {
+  const messages = [{ role: 'user', content: prompt }];
+  const blocks = [];
+  for (let round = 0; round < 4; round++) {
+    const data = await callAnthropic({
+      model: params.model,
+      max_tokens: 3000,
+      system: params.research_system,
+      messages: messages,
+      tools: [tool],
+    }, send, fetchImpl, RESEARCH_CALL_MS, stopSignal);
+    const got = Array.isArray(data.content) ? data.content : [];
+    blocks.push(...got);
+    for (const b of got) {
+      if (b.type === 'server_tool_use' && b.input && b.input.query) {
+        found.queries.push(b.input.query);
+      } else if (b.type === 'web_search_tool_result') {
+        if (Array.isArray(b.content)) {
+          for (const item of b.content) {
+            if (item && item.url) found.results.push({ url: item.url, title: item.title || '', page_age: item.page_age || null });
+          }
+        } else if (b.content && b.content.error_code) {
+          found.search_errors.push(b.content.error_code);
+        }
+      } else if (b.type === 'text' && Array.isArray(b.citations)) {
+        for (const c of b.citations) if (c && c.url) found.citations.push({ url: c.url, title: c.title || '' });
+      }
+    }
+    if (data.stop_reason !== 'pause_turn') break;
+    messages.push({ role: 'assistant', content: got });
+  }
+  let last = -1;
+  blocks.forEach((b, i) => { if (b.type === 'server_tool_use' || b.type === 'web_search_tool_result') last = i; });
+  const text = blocks.slice(last + 1).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  const parsed = extractJson(text);
+  return parsed && Array.isArray(parsed.candidates) ? parsed.candidates : [];
+}
+
 async function runResearch(params, send, fetchImpl) {
   fetchImpl = fetchImpl || fetch;
-  const maxUses = Math.min(20, Math.max(1, parseInt(params.max_searches, 10) || 12));
-  const tool = { type: 'web_search_20250305', name: 'web_search', max_uses: maxUses, user_location: { type: 'approximate', country: 'US' } };
+  const perCategory = Math.min(5, Math.max(1, parseInt(params.searches_per_category, 10) || 3));
+  const tool = { type: 'web_search_20250305', name: 'web_search', max_uses: perCategory, user_location: { type: 'approximate', country: 'US' } };
   if (Array.isArray(params.allowed_domains)) {
     const domains = params.allowed_domains.filter((d) => typeof d === 'string' && /^[a-z0-9.-]+\.[a-z]{2,}(\/[a-z0-9._\/-]*)?$/i.test(d)).slice(0, 60);
     if (domains.length) tool.allowed_domains = domains;
   }
-  const messages = Array.isArray(params.messages) ? params.messages.slice() : [];
-  const allBlocks = [];
-  const queries = [], results = [], citations = [], searchErrors = [];
-  let stopReason = null;
+  const categories = (Array.isArray(params.categories) ? params.categories : []).filter((c) => typeof c === 'string' && c.trim()).slice(0, 8);
+  if (!categories.length) throw new Error('No research categories were sent.');
+  const found = { queries: [], results: [], citations: [], search_errors: [] };
+  const timings = {};
 
-  for (let round = 0; round < 8; round++) {
-    const data = await callAnthropic({
-      model: params.model,
-      max_tokens: params.max_tokens || 10000,
-      system: params.system,
-      messages: messages,
-      tools: [tool],
-    }, send, fetchImpl);
-    const blocks = Array.isArray(data.content) ? data.content : [];
-    allBlocks.push(...blocks);
-    for (const b of blocks) {
-      if (b.type === 'server_tool_use' && b.input && b.input.query) {
-        queries.push(b.input.query);
-      } else if (b.type === 'web_search_tool_result') {
-        if (Array.isArray(b.content)) {
-          for (const item of b.content) {
-            if (item && item.url) results.push({ url: item.url, title: item.title || '', page_age: item.page_age || null });
-          }
-        } else if (b.content && b.content.error_code) {
-          searchErrors.push(b.content.error_code);
-        }
-      } else if (b.type === 'text' && Array.isArray(b.citations)) {
-        for (const c of b.citations) {
-          if (c && c.url) citations.push({ url: c.url, title: c.title || '' });
-        }
-      }
+  // ── Stage 1: research all categories at once, with a hard stage deadline
+  const t1 = Date.now();
+  const stage = new AbortController();
+  const deadline = setTimeout(() => stage.abort(new Error('research time limit')), RESEARCH_STAGE_MS);
+  const notes = [];
+  let done = 0, failed = 0;
+  send('progress', { message: 'Researching all ' + categories.length + ' categories at once...' });
+  await Promise.all(categories.map(async (prompt, i) => {
+    await sleep(i * 750); // small stagger to avoid a burst
+    try {
+      const cands = await researchCategory(prompt, params, tool, found, send, fetchImpl, stage.signal);
+      cands.slice(0, 3).forEach((c) => notes.push(Object.assign({ category: i + 1 }, c)));
+    } catch (e) {
+      failed++;
+      console.error('[FFF] Category ' + (i + 1) + ' failed: ' + e.message);
     }
-    stopReason = data.stop_reason;
-    send('progress', {
-      message: 'Searched the web ' + queries.length + ' time' + (queries.length === 1 ? '' : 's') + ' \u00B7 ' + results.length + ' articles found',
-      searches: queries.length,
+    done++;
+    send('progress', { message: 'Research: ' + done + ' of ' + categories.length + ' categories done \u00B7 ' + found.queries.length + ' searches \u00B7 ' + notes.length + ' candidate stories' });
+  }));
+  clearTimeout(deadline);
+  timings.research_sec = Math.round((Date.now() - t1) / 1000);
+
+  // Keep only notes whose URL really came back from a search, and attach its date
+  const byKey = {};
+  found.results.concat(found.citations).forEach((r) => { const k = urlKey(r.url); if (k && (!byKey[k] || (!byKey[k].page_age && r.page_age))) byKey[k] = r; });
+  const verifiedNotes = notes
+    .filter((n) => n && n.url && byKey[urlKey(n.url)])
+    .map((n) => {
+      const hit = byKey[urlKey(n.url)];
+      return {
+        category: n.category,
+        headline: hit.title || n.headline || '',
+        outlet: n.outlet || '',
+        url: hit.url,
+        published: hit.page_age || n.published || null,
+        facts: Array.isArray(n.facts) ? n.facts.slice(0, 8) : [],
+        why_it_matters: n.why_it_matters || '',
+      };
     });
-    if (stopReason !== 'pause_turn') break;
-    // Keep every paused piece in order, then ask Claude to carry on
-    messages.push({ role: 'assistant', content: blocks });
-    send('progress', { message: 'Still researching (' + queries.length + ' searches so far)...' });
+  console.log('[FFF] Stage 1: ' + timings.research_sec + 's, ' + found.queries.length + ' searches, ' + notes.length + ' notes, ' + verifiedNotes.length + ' with verified URLs, ' + failed + ' categories failed');
+  if (!verifiedNotes.length) {
+    const why = found.queries.length === 0 ? ' No searches ran' + (failed ? ' (' + failed + ' research runs failed)' : '') + '.' : '';
+    throw new Error('Live research found no qualifying stories from approved outlets this week.' + why + ' Please try again in a few minutes.');
   }
 
-  // The edition is the text Claude wrote after its last search
-  let lastSearch = -1;
-  allBlocks.forEach((b, i) => { if (b.type === 'server_tool_use' || b.type === 'web_search_tool_result') lastSearch = i; });
-  const text = allBlocks.slice(lastSearch + 1).filter((b) => b.type === 'text').map((b) => b.text).join('');
-  return { text, stop_reason: stopReason, queries, results, citations, search_errors: searchErrors };
+  // ── Stage 2: write the edition from the verified notes only (no tools)
+  send('progress', { message: 'Writing the edition from ' + verifiedNotes.length + ' verified stories...' });
+  const t2 = Date.now();
+  const writeUser = String(params.writer_user || '') +
+    '\n\nRESEARCH NOTES \u2014 the only material you may use. Gathered from live web searches this week; every url below is verified:\n' +
+    JSON.stringify(verifiedNotes, null, 1);
+  const data = await callAnthropic({
+    model: params.model,
+    max_tokens: Math.min(10000, parseInt(params.max_tokens, 10) || 8000),
+    system: params.system,
+    messages: [{ role: 'user', content: writeUser }],
+  }, send, fetchImpl, WRITE_CALL_MS, null);
+  timings.write_sec = Math.round((Date.now() - t2) / 1000);
+  const text = (Array.isArray(data.content) ? data.content : []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  return {
+    text,
+    stop_reason: data.stop_reason,
+    queries: found.queries,
+    results: found.results,
+    citations: found.citations,
+    search_errors: found.search_errors,
+    notes: verifiedNotes.length,
+    categories_failed: failed,
+    timings,
+  };
 }
 
 app.post('/api/research', async (req, res) => {
@@ -131,12 +225,11 @@ app.post('/api/research', async (req, res) => {
   const heartbeat = setInterval(() => { if (open) res.write(': keep-alive\n\n'); }, 10000);
   const started = Date.now();
   try {
-    send('progress', { message: 'Searching approved outlets for this week\'s stories...' });
     const result = await runResearch(req.body || {}, send);
-    console.log('[FFF] Research done in ' + Math.round((Date.now() - started) / 1000) + 's: ' + result.queries.length + ' searches, ' + result.results.length + ' results, stop=' + result.stop_reason);
+    console.log('[FFF] Done in ' + Math.round((Date.now() - started) / 1000) + 's (research ' + result.timings.research_sec + 's, writing ' + result.timings.write_sec + 's)');
     send('result', result);
   } catch (err) {
-    console.error('[FFF] Research failed:', err.message);
+    console.error('[FFF] Research failed after ' + Math.round((Date.now() - started) / 1000) + 's:', err.message);
     send('error', { message: err.message, status: err.status || null });
   } finally {
     clearInterval(heartbeat);
