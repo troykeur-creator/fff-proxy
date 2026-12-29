@@ -17,7 +17,7 @@ app.use(express.json({ limit: '10mb' }));
 // Health check
 app.get('/', (req, res) => {
   // "research: true" tells the app this proxy can run live, verifiable web research
-  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 6 });
+  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 7 });
 });
 
 // ── Live research (v2: parallel research, then write) ─────────────────────────
@@ -246,8 +246,18 @@ async function runResearch(params, send, fetchImpl) {
             }
             // Domain list rejected (e.g. by organization settings) -> search without it; the app still rejects off-list outlets
             if (e.status === 400 && /domain/i.test(m) && cfg.tool.allowed_domains) {
-              console.error('[FFF] Domain list rejected (' + m + '); searching without it');
-              delete cfg.tool.allowed_domains;
+              const list = cfg.tool.allowed_domains;
+              let named = list.filter((d) => m.toLowerCase().indexOf(d.toLowerCase()) !== -1);
+              if (!named.length) named = list.filter((d) => d.indexOf('/') !== -1); // entries with a path are the usual suspects
+              if (named.length && named.length < list.length) {
+                cfg.tool.allowed_domains = list.filter((d) => named.indexOf(d) === -1);
+                console.error('[FFF] Outlet list adjusted, removed: ' + named.join(', ') + ' (' + m + ')');
+                send('progress', { message: 'Outlet list adjusted for your Anthropic settings (removed ' + named.join(', ') + ')' });
+              } else {
+                delete cfg.tool.allowed_domains; // last resort: results are still filtered to approved outlets below
+                console.error('[FFF] Outlet list rejected (' + m + '); searching without it, filtering results afterwards');
+                send('progress', { message: 'Outlet list rejected by your Anthropic settings; filtering results to approved outlets instead' });
+              }
               continue;
             }
             throw e;
@@ -267,6 +277,16 @@ async function runResearch(params, send, fetchImpl) {
   }
 
   // Notes the app will accept: URL really returned by a search, no older than 14 days, one per article
+  const approvedList = Array.isArray(params.allowed_domains) ? params.allowed_domains.filter((d) => typeof d === 'string') : [];
+  function isApproved(u) {
+    if (!approvedList.length) return true;
+    try {
+      const host = new URL(u).hostname.toLowerCase();
+      return approvedList.some((d) => { const h = d.split('/')[0].toLowerCase(); return host === h || host.endsWith('.' + h); });
+    } catch (e) { return false; }
+  }
+  const excluded = {};
+  (Array.isArray(params.exclude_urls) ? params.exclude_urls : []).forEach((u) => { const k = urlKey(u); if (k) excluded[k] = true; });
   function usableNotes() {
     const byKey = {};
     found.results.concat(found.citations).forEach((r) => { const k = urlKey(r.url); if (k && (!byKey[k] || (!byKey[k].page_age && r.page_age))) byKey[k] = r; });
@@ -276,7 +296,7 @@ async function runResearch(params, send, fetchImpl) {
     notes.forEach((n) => {
       const k = n && n.url && urlKey(n.url);
       const hit = k && byKey[k];
-      if (!hit || seen[k]) return;
+      if (!hit || seen[k] || excluded[k] || !isApproved(hit.url)) return;
       const t = parseAge(hit.page_age);
       if (t && t < cutoff) return;
       seen[k] = true;
@@ -321,10 +341,25 @@ async function runResearch(params, send, fetchImpl) {
     send('progress', { message: 'Step 1 of 2 \u2014 Only ' + usable.length + ' usable stories so far; running a broader back-up search (last ' + MAX_AGE_DAYS + ' days)...' });
     await runPass(backupPrompts, backupSystem, 75000, 'Back-up');
     usable = usableNotes();
+    if (usable.length < MIN_STORIES && Date.now() - t1 < 200000) {
+      passes = 3;
+      const extraPrompts = [
+        { category: 4, text: 'Find US or Canadian cybersecurity news about scams, fraud campaigns, malware or skimming aimed at online shoppers, retailers, or loyalty and gift card programs.' },
+        { category: 5, text: 'Find US or Canadian news about people charged, sentenced, or arrested for fraud, identity theft, or retail theft rings.' },
+        { category: 2, text: 'Find news about fraud, scams, theft, or security incidents involving Walmart, Target, Amazon, Costco, Best Buy, Lowe\'s, or other large North American retailers.' },
+        { category: 6, text: 'Find US or Canadian news about consumer fraud warnings, scam statistics, or fraud loss reports from the FTC, FBI, CFPB, banks, or card networks.' },
+      ];
+      send('progress', { message: 'Step 1 of 2 \u2014 Still only ' + usable.length + ' usable stories; running one more search round...' });
+      await runPass(extraPrompts, backupSystem, 70000, 'Extra');
+      usable = usableNotes();
+    }
   }
   timings.research_sec = Math.round((Date.now() - t1) / 1000);
   const verifiedNotes = usable;
   console.log('[FFF] Stage 1: ' + timings.research_sec + 's, ' + passes + ' pass(es), ' + found.queries.length + ' searches, ' + notes.length + ' notes, ' + verifiedNotes.length + ' usable, ' + failed + ' searches failed');
+  if (verifiedNotes.length && verifiedNotes.length < MIN_STORIES) {
+    throw new Error('Only ' + verifiedNotes.length + ' verified ' + (verifiedNotes.length === 1 ? 'story' : 'stories') + ' from approved outlets turned up in the last ' + MAX_AGE_DAYS + ' days after ' + found.queries.length + ' searches, below the 3-story minimum, so no edition was written. Please try again in a few hours.');
+  }
   if (!verifiedNotes.length) {
     if (failures.length && failures.length >= failed && found.queries.length === 0) {
       const top = failures[0];
@@ -350,21 +385,47 @@ async function runResearch(params, send, fetchImpl) {
       ? 'write at least ' + MIN_STORIES + ' and at most 5 stories. There are ' + verifiedNotes.length + ' notes above; choose the strongest ' + MIN_STORIES + '-' + Math.min(5, verifiedNotes.length) + ', preferring peer retailers, identity fraud, and the most recent. '
       : 'only ' + verifiedNotes.length + ' notes are available, so write one story per note. ') +
     'Base each story on a different note, and cite that note\'s url as the story\'s source.';
-  let lastSent = 0;
-  const data = await streamAnthropic({
-    model: params.model,
-    max_tokens: Math.min(10000, parseInt(params.max_tokens, 10) || 8000),
-    system: params.system,
-    messages: [{ role: 'user', content: writeUser }],
-  }, (soFar) => {
-    const now = Date.now();
-    if (now - lastSent < 1500) return;
-    lastSent = now;
-    const words = soFar.split(/\s+/).filter(Boolean).length;
-    send('progress', { message: 'Step 2 of 2 \u2014 Writing the edition... ' + words + ' words so far' });
-  }, send, fetchImpl, WRITE_CALL_MS);
-  timings.write_sec = Math.round((Date.now() - t2) / 1000);
-  const text = data.text;
+  // Count stories that cite a verified note exactly (the same test the app applies)
+  const noteKeys = {};
+  verifiedNotes.forEach((n) => { noteKeys[urlKey(n.url)] = true; });
+  function verifiedStoryCount(t) {
+    const j = extractJson(t || '');
+    if (!j || !Array.isArray(j.stories) || !Array.isArray(j.sources)) return 0;
+    const good = j.sources.map((src) => !!(src && noteKeys[urlKey(src.article_url)]));
+    return j.stories.filter((st) => (Array.isArray(st && st.refs) ? st.refs : []).some((n) => good[parseInt(n, 10) - 1])).length;
+  }
+  let messages = [{ role: 'user', content: writeUser }];
+  let data, text, storyCount = 0;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let lastSent = 0;
+    data = await streamAnthropic({
+      model: params.model,
+      max_tokens: Math.min(10000, parseInt(params.max_tokens, 10) || 8000),
+      system: params.system,
+      messages: messages,
+    }, (soFar) => {
+      const now = Date.now();
+      if (now - lastSent < 1500) return;
+      lastSent = now;
+      const words = soFar.split(/\s+/).filter(Boolean).length;
+      send('progress', { message: 'Step 2 of 2 \u2014 ' + (attempt ? 'Rewriting' : 'Writing') + ' the edition... ' + words + ' words so far' });
+    }, send, fetchImpl, WRITE_CALL_MS);
+    text = data.text;
+    storyCount = verifiedStoryCount(text);
+    console.log('[FFF] Draft ' + (attempt + 1) + ': ' + storyCount + ' verified stories');
+    if (storyCount >= MIN_STORIES) break;
+    if (attempt === 0) {
+      send('progress', { message: 'Step 2 of 2 \u2014 Draft had only ' + storyCount + ' verified ' + (storyCount === 1 ? 'story' : 'stories') + '; rewriting to reach at least 3...' });
+      messages = [
+        { role: 'user', content: writeUser },
+        { role: 'assistant', content: text },
+        { role: 'user', content: 'Your draft has only ' + storyCount + ' stories whose source article_url exactly matches a note url. Rewrite the complete edition as JSON with at least ' + MIN_STORIES + ' and at most 5 stories. Each story must be based on a different note and cite it: copy that note\'s url exactly into the source\'s article_url and put that source\'s number in the story\'s refs. Return only the JSON.' },
+      ];
+    }
+  }
+  if (storyCount < MIN_STORIES) {
+    throw new Error('The writer produced only ' + storyCount + ' verified ' + (storyCount === 1 ? 'story' : 'stories') + ' after a rewrite, below the 3-story minimum, so the edition was not delivered. Please hit Generate again.');
+  }
   return {
     text,
     stop_reason: data.stop_reason,
