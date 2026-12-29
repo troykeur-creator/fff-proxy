@@ -17,7 +17,7 @@ app.use(express.json({ limit: '10mb' }));
 // Health check
 app.get('/', (req, res) => {
   // "research: true" tells the app this proxy can run live, verifiable web research
-  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 2 });
+  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 3 });
 });
 
 // ── Live research (v2: parallel research, then write) ─────────────────────────
@@ -29,9 +29,9 @@ app.get('/', (req, res) => {
 // event carries every URL the searches returned so the app can verify footnotes.
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const RESEARCH_STAGE_MS = parseInt(process.env.FFF_RESEARCH_STAGE_MS, 10) || 210000;   // stage 1 cap: 3.5 min
-const RESEARCH_CALL_MS = 150000;    // one research run
-const WRITE_CALL_MS = 210000;       // stage 2 cap: 3.5 min
+const RESEARCH_STAGE_MS = parseInt(process.env.FFF_RESEARCH_STAGE_MS, 10) || 120000;   // stage 1 cap: 2 min
+const RESEARCH_CALL_MS = 110000;    // one research run
+const WRITE_CALL_MS = 180000;       // stage 2 cap: 3 min
 
 function anySignal(signals) {
   const list = signals.filter(Boolean);
@@ -80,6 +80,56 @@ function extractJson(text) {
   try { return JSON.parse(s.replace(/,(\s*[}\]])/g, '$1')); } catch (e) { return null; }
 }
 
+// Stream one call (no tools) and report text as it arrives; retries busy errors
+async function streamAnthropic(body, onText, send, fetchImpl, timeoutMs) {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await fetchImpl(ANTHROPIC_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(Object.assign({}, body, { stream: true })),
+      signal: deadline,
+    });
+    if (!r.ok) {
+      const raw = await r.text();
+      let msg = 'AI service error (HTTP ' + r.status + ')';
+      try { const j = JSON.parse(raw); if (j.error && j.error.message) msg = j.error.message; } catch (e) { }
+      const retryable = r.status === 429 || r.status === 529 || r.status >= 500;
+      if (!retryable || attempt === 2) { const e = new Error(msg); e.status = r.status; throw e; }
+      const wait = Math.min(20, parseInt((r.headers && r.headers.get && r.headers.get('retry-after')) || '0', 10) || 8 * (attempt + 1));
+      send('progress', { message: 'The AI service is busy. Retrying in ' + wait + ' sec...' });
+      await sleep(wait * 1000);
+      continue;
+    }
+    let buffer = '', text = '', stopReason = null;
+    const decoder = new TextDecoder();
+    for await (const chunk of r.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let nl;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line.indexOf('data:') !== 0) continue;
+        let ev;
+        try { ev = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+        if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') {
+          text += ev.delta.text;
+          onText(text);
+        } else if (ev.type === 'message_delta' && ev.delta && ev.delta.stop_reason) {
+          stopReason = ev.delta.stop_reason;
+        } else if (ev.type === 'error') {
+          throw new Error((ev.error && ev.error.message) || 'The AI service reported an error while writing.');
+        }
+      }
+    }
+    return { text, stop_reason: stopReason };
+  }
+}
+
 function urlKey(u) {
   try {
     const x = new URL(String(u || '').trim());
@@ -93,8 +143,8 @@ async function researchCategory(prompt, params, tool, found, send, fetchImpl, st
   const blocks = [];
   for (let round = 0; round < 4; round++) {
     const data = await callAnthropic({
-      model: params.model,
-      max_tokens: 3000,
+      model: params.research_model || params.model,
+      max_tokens: 2500,
       system: params.research_system,
       messages: messages,
       tools: [tool],
@@ -145,7 +195,7 @@ async function runResearch(params, send, fetchImpl) {
   const deadline = setTimeout(() => stage.abort(new Error('research time limit')), RESEARCH_STAGE_MS);
   const notes = [];
   let done = 0, failed = 0;
-  send('progress', { message: 'Researching all ' + categories.length + ' categories at once...' });
+  send('progress', { message: 'Step 1 of 2 \u2014 Researching all ' + categories.length + ' categories at once (up to 2 min)...' });
   await Promise.all(categories.map(async (prompt, i) => {
     await sleep(i * 750); // small stagger to avoid a burst
     try {
@@ -156,7 +206,7 @@ async function runResearch(params, send, fetchImpl) {
       console.error('[FFF] Category ' + (i + 1) + ' failed: ' + e.message);
     }
     done++;
-    send('progress', { message: 'Research: ' + done + ' of ' + categories.length + ' categories done \u00B7 ' + found.queries.length + ' searches \u00B7 ' + notes.length + ' candidate stories' });
+    send('progress', { message: 'Step 1 of 2 \u2014 Research: ' + done + ' of ' + categories.length + ' categories done \u00B7 ' + found.queries.length + ' searches \u00B7 ' + notes.length + ' candidate stories' });
   }));
   clearTimeout(deadline);
   timings.research_sec = Math.round((Date.now() - t1) / 1000);
@@ -185,19 +235,26 @@ async function runResearch(params, send, fetchImpl) {
   }
 
   // ── Stage 2: write the edition from the verified notes only (no tools)
-  send('progress', { message: 'Writing the edition from ' + verifiedNotes.length + ' verified stories...' });
+  send('progress', { message: 'Step 2 of 2 \u2014 Writing the edition from ' + verifiedNotes.length + ' verified stories...' });
   const t2 = Date.now();
   const writeUser = String(params.writer_user || '') +
     '\n\nRESEARCH NOTES \u2014 the only material you may use. Gathered from live web searches this week; every url below is verified:\n' +
     JSON.stringify(verifiedNotes, null, 1);
-  const data = await callAnthropic({
+  let lastSent = 0;
+  const data = await streamAnthropic({
     model: params.model,
     max_tokens: Math.min(10000, parseInt(params.max_tokens, 10) || 8000),
     system: params.system,
     messages: [{ role: 'user', content: writeUser }],
-  }, send, fetchImpl, WRITE_CALL_MS, null);
+  }, (soFar) => {
+    const now = Date.now();
+    if (now - lastSent < 1500) return;
+    lastSent = now;
+    const words = soFar.split(/\s+/).filter(Boolean).length;
+    send('progress', { message: 'Step 2 of 2 \u2014 Writing the edition... ' + words + ' words so far' });
+  }, send, fetchImpl, WRITE_CALL_MS);
   timings.write_sec = Math.round((Date.now() - t2) / 1000);
-  const text = (Array.isArray(data.content) ? data.content : []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  const text = data.text;
   return {
     text,
     stop_reason: data.stop_reason,
