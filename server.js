@@ -17,7 +17,7 @@ app.use(express.json({ limit: '10mb' }));
 // Health check
 app.get('/', (req, res) => {
   // "research: true" tells the app this proxy can run live, verifiable web research
-  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 5 });
+  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 6 });
 });
 
 // ── Live research (v2: parallel research, then write) ─────────────────────────
@@ -144,6 +144,16 @@ async function streamAnthropic(body, onText, send, fetchImpl, timeoutMs) {
   } finally { cs.done(); }
 }
 
+function parseAge(v) {
+  if (!v) return null;
+  const t = Date.parse(v);
+  if (!isNaN(t)) return t;
+  const m = String(v).match(/(\d+)\s+(minute|hour|day|week|month|year)s?\s+ago/i);
+  if (!m) return null;
+  const unit = { minute: 6e4, hour: 36e5, day: 864e5, week: 6048e5, month: 2592e6, year: 31536e6 }[m[2].toLowerCase()];
+  return Date.now() - parseInt(m[1], 10) * unit;
+}
+
 function urlKey(u) {
   try {
     const x = new URL(String(u || '').trim());
@@ -203,62 +213,74 @@ async function runResearch(params, send, fetchImpl) {
   const found = { queries: [], results: [], citations: [], search_errors: [] };
   const timings = {};
 
-  // ── Stage 1: research all categories at once, with a hard stage deadline
+  // ── Stage 1: research all categories at once (pass 1), then a broader back-up
+  //    pass if fewer than 5 usable stories came back. Each pass has a hard deadline.
   const t1 = Date.now();
-  const stage = new AbortController();
-  const deadline = setTimeout(() => stage.abort(new Error('research time limit')), RESEARCH_STAGE_MS);
   const notes = [];
-  let done = 0, failed = 0;
   const failures = [];
+  let failed = 0;
   const cfg = { model: params.research_model || params.model, tool: tool };
-  send('progress', { message: 'Step 1 of 2 \u2014 Researching all ' + categories.length + ' categories at once (up to 2 min)...' });
-  await Promise.all(categories.map(async (prompt, i) => {
-    await sleep(i * 750); // small stagger to avoid a burst
-    try {
-      let cands;
-      for (let tryNo = 0; ; tryNo++) {
-        try {
-          cands = await withDeadline(researchCategory(prompt, params, cfg, found, send, fetchImpl, stage.signal), RESEARCH_STAGE_MS + 5000, 'research time limit');
-          break;
-        } catch (e) {
-          const m = String(e.message || '');
-          if (tryNo >= 2 || stage.signal.aborted) throw e;
-          // Fast research model not available -> use the main model
-          if ((e.status === 404 || /model/i.test(m)) && cfg.model !== params.model) {
-            console.error('[FFF] Research model ' + cfg.model + ' rejected (' + m + '); switching to ' + params.model);
-            cfg.model = params.model;
-            continue;
-          }
-          // Domain list rejected (e.g. by organization settings) -> search without it; the app still rejects off-list outlets
-          if (e.status === 400 && /domain/i.test(m) && cfg.tool.allowed_domains) {
-            console.error('[FFF] Domain list rejected (' + m + '); searching without it');
-            delete cfg.tool.allowed_domains;
-            continue;
-          }
-          throw e;
-        }
-      }
-      cands.slice(0, 3).forEach((c) => notes.push(Object.assign({ category: i + 1 }, c)));
-    } catch (e) {
-      failed++;
-      failures.push({ status: e.status || null, message: String(e.message || 'error') });
-      console.error('[FFF] Category ' + (i + 1) + ' failed: ' + e.message);
-      send('progress', { message: 'Category ' + (i + 1) + ' skipped: ' + String(e.message || 'error').slice(0, 120) });
-    }
-    done++;
-    send('progress', { message: 'Step 1 of 2 \u2014 Research: ' + done + ' of ' + categories.length + ' categories done \u00B7 ' + found.queries.length + ' searches \u00B7 ' + notes.length + ' candidate stories' });
-  }));
-  clearTimeout(deadline);
-  timings.research_sec = Math.round((Date.now() - t1) / 1000);
+  const MIN_STORIES = 3, TARGET_POOL = 5, MAX_AGE_DAYS = 14;
 
-  // Keep only notes whose URL really came back from a search, and attach its date
-  const byKey = {};
-  found.results.concat(found.citations).forEach((r) => { const k = urlKey(r.url); if (k && (!byKey[k] || (!byKey[k].page_age && r.page_age))) byKey[k] = r; });
-  const verifiedNotes = notes
-    .filter((n) => n && n.url && byKey[urlKey(n.url)])
-    .map((n) => {
-      const hit = byKey[urlKey(n.url)];
-      return {
+  async function runPass(prompts, system, capMs, label) {
+    const stage = new AbortController();
+    const deadline = setTimeout(() => stage.abort(new Error('research time limit')), capMs);
+    const passParams = Object.assign({}, params, { research_system: system });
+    let done = 0;
+    await Promise.all(prompts.map(async (p, i) => {
+      await sleep(i * 750); // small stagger to avoid a burst
+      try {
+        let cands;
+        for (let tryNo = 0; ; tryNo++) {
+          try {
+            cands = await withDeadline(researchCategory(p.text, passParams, cfg, found, send, fetchImpl, stage.signal), capMs + 5000, 'research time limit');
+            break;
+          } catch (e) {
+            const m = String(e.message || '');
+            if (tryNo >= 2 || stage.signal.aborted) throw e;
+            // Fast research model not available -> use the main model
+            if ((e.status === 404 || /model/i.test(m)) && cfg.model !== params.model) {
+              console.error('[FFF] Research model ' + cfg.model + ' rejected (' + m + '); switching to ' + params.model);
+              cfg.model = params.model;
+              continue;
+            }
+            // Domain list rejected (e.g. by organization settings) -> search without it; the app still rejects off-list outlets
+            if (e.status === 400 && /domain/i.test(m) && cfg.tool.allowed_domains) {
+              console.error('[FFF] Domain list rejected (' + m + '); searching without it');
+              delete cfg.tool.allowed_domains;
+              continue;
+            }
+            throw e;
+          }
+        }
+        cands.slice(0, 4).forEach((c) => notes.push(Object.assign({ category: p.category }, c)));
+      } catch (e) {
+        failed++;
+        failures.push({ status: e.status || null, message: String(e.message || 'error') });
+        console.error('[FFF] ' + label + ' search ' + (i + 1) + ' failed: ' + e.message);
+        send('progress', { message: label + ' search ' + (i + 1) + ' skipped: ' + String(e.message || 'error').slice(0, 120) });
+      }
+      done++;
+      send('progress', { message: 'Step 1 of 2 \u2014 ' + label + ': ' + done + ' of ' + prompts.length + ' done \u00B7 ' + found.queries.length + ' searches \u00B7 ' + usableNotes().length + ' usable stories' });
+    }));
+    clearTimeout(deadline);
+  }
+
+  // Notes the app will accept: URL really returned by a search, no older than 14 days, one per article
+  function usableNotes() {
+    const byKey = {};
+    found.results.concat(found.citations).forEach((r) => { const k = urlKey(r.url); if (k && (!byKey[k] || (!byKey[k].page_age && r.page_age))) byKey[k] = r; });
+    const cutoff = Date.now() - MAX_AGE_DAYS * 864e5;
+    const seen = {};
+    const out = [];
+    notes.forEach((n) => {
+      const k = n && n.url && urlKey(n.url);
+      const hit = k && byKey[k];
+      if (!hit || seen[k]) return;
+      const t = parseAge(hit.page_age);
+      if (t && t < cutoff) return;
+      seen[k] = true;
+      out.push({
         category: n.category,
         headline: hit.title || n.headline || '',
         outlet: n.outlet || '',
@@ -266,11 +288,45 @@ async function runResearch(params, send, fetchImpl) {
         published: hit.page_age || n.published || null,
         facts: Array.isArray(n.facts) ? n.facts.slice(0, 8) : [],
         why_it_matters: n.why_it_matters || '',
-      };
+      });
     });
-  console.log('[FFF] Stage 1: ' + timings.research_sec + 's, ' + found.queries.length + ' searches, ' + notes.length + ' notes, ' + verifiedNotes.length + ' with verified URLs, ' + failed + ' categories failed');
+    return out;
+  }
+
+  send('progress', { message: 'Step 1 of 2 \u2014 Researching all ' + categories.length + ' categories at once (up to 2 min)...' });
+  await runPass(categories.map((text, i) => ({ text: text, category: i + 1 })), params.research_system, RESEARCH_STAGE_MS, 'Research');
+  let usable = usableNotes();
+  let passes = 1;
+
+  if (usable.length < TARGET_POOL && Date.now() - t1 < 150000) {
+    passes = 2;
+    const fmt = (d) => d.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
+    const today = fmt(new Date()), start = fmt(new Date(Date.now() - MAX_AGE_DAYS * 864e5));
+    const backupSystem = 'You are a research assistant for "Friday Fraud Facts", a weekly fraud newsletter for The Home Depot\'s fraud prevention team.\n' +
+      'Today is ' + today + '. DATE WINDOW: ' + start + ' through ' + today + '.\n\n' +
+      'Use web_search (2-3 searches) to find real news articles published inside the DATE WINDOW that fit the topic you are given. Searches only reach approved outlets.\n\n' +
+      'Return ONLY this JSON object and nothing else:\n' +
+      '{"candidates":[{"headline":"headline as shown in the search result","outlet":"publication name","url":"exact URL from the search results","published":"publish date as shown","facts":["specific fact from the article"],"why_it_matters":"one line on why a big-box home-improvement retailer\'s fraud team should care"}]}\n\n' +
+      'Rules:\n- Up to 4 candidates, newest first. If nothing qualifies, return {"candidates":[]}.\n' +
+      '- url must be copied exactly from a search result. Never guess, shorten, or rebuild a URL.\n' +
+      '- 3-6 facts per candidate, taken only from the article: names of companies and agencies, dollar amounts, counts, dates, and how the scheme worked.\n' +
+      '- Skip anything published before the DATE WINDOW, opinion pieces with no news, and stories outside the US and Canada.\n' +
+      '- Write the JSON as soon as you finish searching. No commentary.';
+    const backupPrompts = [
+      { category: 3, text: 'Find US or Canadian retail and e-commerce fraud news: scams targeting shoppers, gift card fraud, return fraud, organized retail crime, or fraud schemes at retailers.' },
+      { category: 5, text: 'Find US or Canadian law enforcement or regulatory actions on fraud, identity theft, scams, or money laundering: DOJ indictments or sentencings, FTC actions, FBI or IC3 alerts, CFPB actions, RCMP or Canadian Anti-Fraud Centre warnings.' },
+      { category: 1, text: 'Find US or Canadian news on identity theft, account takeover, phishing, credential theft, or data breaches that expose customer accounts.' },
+      { category: 6, text: 'Find US or Canadian news on payment card fraud, card skimming, payment scams, or check fraud.' },
+    ];
+    send('progress', { message: 'Step 1 of 2 \u2014 Only ' + usable.length + ' usable stories so far; running a broader back-up search (last ' + MAX_AGE_DAYS + ' days)...' });
+    await runPass(backupPrompts, backupSystem, 75000, 'Back-up');
+    usable = usableNotes();
+  }
+  timings.research_sec = Math.round((Date.now() - t1) / 1000);
+  const verifiedNotes = usable;
+  console.log('[FFF] Stage 1: ' + timings.research_sec + 's, ' + passes + ' pass(es), ' + found.queries.length + ' searches, ' + notes.length + ' notes, ' + verifiedNotes.length + ' usable, ' + failed + ' searches failed');
   if (!verifiedNotes.length) {
-    if (failures.length) {
+    if (failures.length && failures.length >= failed && found.queries.length === 0) {
       const top = failures[0];
       const m = top.message;
       let advice = '';
@@ -278,9 +334,9 @@ async function runResearch(params, send, fetchImpl) {
       else if (/credit balance|billing|payment/i.test(m)) advice = ' Your Anthropic account needs credits: sign in at platform.claude.com, open Billing, add credits, then try again.';
       else if (top.status === 401 || /api key|authentication|x-api-key/i.test(m)) advice = ' The server\'s Anthropic API key was rejected: check ANTHROPIC_API_KEY in Render \u2192 fff-proxy \u2192 Environment.';
       else if (top.status === 429 || /rate limit/i.test(m)) advice = ' Your Anthropic account hit its rate limit. Wait 2 minutes and try again.';
-      throw new Error('Research failed in ' + failures.length + ' of ' + categories.length + ' categories. The AI service said: "' + m.slice(0, 220) + '".' + advice);
+      throw new Error('Research failed in ' + failures.length + ' searches. The AI service said: "' + m.slice(0, 220) + '".' + advice);
     }
-    throw new Error('Live research ran ' + found.queries.length + ' searches but found no qualifying stories from approved outlets in the last 7 days. Please try again later.');
+    throw new Error('Live research ran ' + found.queries.length + ' searches but found no qualifying stories from approved outlets in the last ' + MAX_AGE_DAYS + ' days. Please try again later.');
   }
 
   // ── Stage 2: write the edition from the verified notes only (no tools)
@@ -288,7 +344,12 @@ async function runResearch(params, send, fetchImpl) {
   const t2 = Date.now();
   const writeUser = String(params.writer_user || '') +
     '\n\nRESEARCH NOTES \u2014 the only material you may use. Gathered from live web searches this week; every url below is verified:\n' +
-    JSON.stringify(verifiedNotes, null, 1);
+    JSON.stringify(verifiedNotes, null, 1) +
+    '\n\nSTORY COUNT \u2014 this rule overrides every other story-count rule: ' +
+    (verifiedNotes.length >= MIN_STORIES
+      ? 'write at least ' + MIN_STORIES + ' and at most 5 stories. There are ' + verifiedNotes.length + ' notes above; choose the strongest ' + MIN_STORIES + '-' + Math.min(5, verifiedNotes.length) + ', preferring peer retailers, identity fraud, and the most recent. '
+      : 'only ' + verifiedNotes.length + ' notes are available, so write one story per note. ') +
+    'Base each story on a different note, and cite that note\'s url as the story\'s source.';
   let lastSent = 0;
   const data = await streamAnthropic({
     model: params.model,
@@ -335,7 +396,7 @@ app.post('/api/research', async (req, res) => {
   let watchdog;
   try {
     // Safety net: the whole run must finish within 6 minutes, no matter what
-    const limit = new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error('The research run hit the 6-minute limit and was stopped. Please try again.')), 360000); });
+    const limit = new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error('The research run hit the 6\u00BD-minute limit and was stopped. Please try again.')), 395000); });
     const result = await Promise.race([runResearch(req.body || {}, send), limit]);
     console.log('[FFF] Done in ' + Math.round((Date.now() - started) / 1000) + 's (research ' + result.timings.research_sec + 's, writing ' + result.timings.write_sec + 's)');
     send('result', result);
