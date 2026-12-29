@@ -17,7 +17,7 @@ app.use(express.json({ limit: '10mb' }));
 // Health check
 app.get('/', (req, res) => {
   // "research: true" tells the app this proxy can run live, verifiable web research
-  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 3 });
+  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 4 });
 });
 
 // ── Live research (v2: parallel research, then write) ─────────────────────────
@@ -33,18 +33,29 @@ const RESEARCH_STAGE_MS = parseInt(process.env.FFF_RESEARCH_STAGE_MS, 10) || 120
 const RESEARCH_CALL_MS = 110000;    // one research run
 const WRITE_CALL_MS = 180000;       // stage 2 cap: 3 min
 
-function anySignal(signals) {
-  const list = signals.filter(Boolean);
-  if (AbortSignal.any) return AbortSignal.any(list);
+// One abort controller per call, fired by a plain timer or by the stage stop signal
+function callSignal(timeoutMs, stopSignal) {
   const c = new AbortController();
-  list.forEach((s) => { if (s.aborted) c.abort(s.reason); else s.addEventListener('abort', () => c.abort(s.reason), { once: true }); });
-  return c.signal;
+  const timer = setTimeout(() => c.abort(new Error('timed out')), timeoutMs);
+  if (stopSignal) {
+    if (stopSignal.aborted) c.abort(stopSignal.reason);
+    else stopSignal.addEventListener('abort', () => c.abort(stopSignal.reason), { once: true });
+  }
+  return { signal: c.signal, done: () => clearTimeout(timer) };
+}
+// Reject when the time is up even if the underlying call ignores its abort signal
+function withDeadline(promise, ms, label) {
+  let t;
+  return Promise.race([promise, new Promise((_, reject) => { t = setTimeout(() => reject(new Error(label)), ms); })]).finally(() => clearTimeout(t));
 }
 
 async function callAnthropic(body, send, fetchImpl, timeoutMs, stopSignal) {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (stopSignal && stopSignal.aborted) throw new Error('Stopped: time limit reached');
-    const r = await fetchImpl(ANTHROPIC_URL, {
+    const cs = callSignal(timeoutMs || 300000, stopSignal);
+    let r, raw;
+    try {
+    r = await fetchImpl(ANTHROPIC_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -52,9 +63,10 @@ async function callAnthropic(body, send, fetchImpl, timeoutMs, stopSignal) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(body),
-      signal: anySignal([AbortSignal.timeout(timeoutMs || 300000), stopSignal]),
+      signal: cs.signal,
     });
-    const raw = await r.text();
+    raw = await r.text();
+    } finally { cs.done(); }
     let data;
     try { data = JSON.parse(raw); } catch (e) { throw new Error('Unreadable reply from the AI service (HTTP ' + r.status + ').'); }
     if (r.ok) return data;
@@ -82,7 +94,8 @@ function extractJson(text) {
 
 // Stream one call (no tools) and report text as it arrives; retries busy errors
 async function streamAnthropic(body, onText, send, fetchImpl, timeoutMs) {
-  const deadline = AbortSignal.timeout(timeoutMs);
+  const cs = callSignal(timeoutMs, null);
+  try {
   for (let attempt = 0; attempt < 3; attempt++) {
     const r = await fetchImpl(ANTHROPIC_URL, {
       method: 'POST',
@@ -92,7 +105,7 @@ async function streamAnthropic(body, onText, send, fetchImpl, timeoutMs) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(Object.assign({}, body, { stream: true })),
-      signal: deadline,
+      signal: cs.signal,
     });
     if (!r.ok) {
       const raw = await r.text();
@@ -128,6 +141,7 @@ async function streamAnthropic(body, onText, send, fetchImpl, timeoutMs) {
     }
     return { text, stop_reason: stopReason };
   }
+  } finally { cs.done(); }
 }
 
 function urlKey(u) {
@@ -199,11 +213,12 @@ async function runResearch(params, send, fetchImpl) {
   await Promise.all(categories.map(async (prompt, i) => {
     await sleep(i * 750); // small stagger to avoid a burst
     try {
-      const cands = await researchCategory(prompt, params, tool, found, send, fetchImpl, stage.signal);
+      const cands = await withDeadline(researchCategory(prompt, params, tool, found, send, fetchImpl, stage.signal), RESEARCH_STAGE_MS + 5000, 'research time limit');
       cands.slice(0, 3).forEach((c) => notes.push(Object.assign({ category: i + 1 }, c)));
     } catch (e) {
       failed++;
       console.error('[FFF] Category ' + (i + 1) + ' failed: ' + e.message);
+      send('progress', { message: 'Category ' + (i + 1) + ' skipped: ' + String(e.message || 'error').slice(0, 120) });
     }
     done++;
     send('progress', { message: 'Step 1 of 2 \u2014 Research: ' + done + ' of ' + categories.length + ' categories done \u00B7 ' + found.queries.length + ' searches \u00B7 ' + notes.length + ' candidate stories' });
@@ -276,21 +291,27 @@ app.post('/api/research', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
+  // Watch the RESPONSE for a real disconnect. (The request's own "close" event
+  // fires as soon as its body has been read, while the browser is still connected.)
   let open = true;
-  req.on('close', () => { open = false; });
-  const send = (event, data) => { if (open) res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); };
-  const heartbeat = setInterval(() => { if (open) res.write(': keep-alive\n\n'); }, 10000);
+  res.on('close', () => { open = false; });
+  const send = (event, data) => { if (open && !res.writableEnded) res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); };
+  const heartbeat = setInterval(() => { if (open && !res.writableEnded) res.write(': keep-alive\n\n'); }, 10000);
   const started = Date.now();
+  let watchdog;
   try {
-    const result = await runResearch(req.body || {}, send);
+    // Safety net: the whole run must finish within 6 minutes, no matter what
+    const limit = new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error('The research run hit the 6-minute limit and was stopped. Please try again.')), 360000); });
+    const result = await Promise.race([runResearch(req.body || {}, send), limit]);
     console.log('[FFF] Done in ' + Math.round((Date.now() - started) / 1000) + 's (research ' + result.timings.research_sec + 's, writing ' + result.timings.write_sec + 's)');
     send('result', result);
   } catch (err) {
     console.error('[FFF] Research failed after ' + Math.round((Date.now() - started) / 1000) + 's:', err.message);
     send('error', { message: err.message, status: err.status || null });
   } finally {
+    clearTimeout(watchdog);
     clearInterval(heartbeat);
-    if (open) res.end();
+    if (!res.writableEnded) res.end();
   }
 });
 
