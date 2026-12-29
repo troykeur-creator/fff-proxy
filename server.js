@@ -17,7 +17,7 @@ app.use(express.json({ limit: '10mb' }));
 // Health check
 app.get('/', (req, res) => {
   // "research: true" tells the app this proxy can run live, verifiable web research
-  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 4 });
+  res.json({ status: 'Friday Fraud Facts Proxy — OK', streaming: true, research: true, research_version: 5 });
 });
 
 // ── Live research (v2: parallel research, then write) ─────────────────────────
@@ -152,16 +152,16 @@ function urlKey(u) {
 }
 
 // Research one category; adds everything the searches return to `found`
-async function researchCategory(prompt, params, tool, found, send, fetchImpl, stopSignal) {
+async function researchCategory(prompt, params, cfg, found, send, fetchImpl, stopSignal) {
   const messages = [{ role: 'user', content: prompt }];
   const blocks = [];
   for (let round = 0; round < 4; round++) {
     const data = await callAnthropic({
-      model: params.research_model || params.model,
+      model: cfg.model,
       max_tokens: 2500,
       system: params.research_system,
       messages: messages,
-      tools: [tool],
+      tools: [cfg.tool],
     }, send, fetchImpl, RESEARCH_CALL_MS, stopSignal);
     const got = Array.isArray(data.content) ? data.content : [];
     blocks.push(...got);
@@ -209,14 +209,39 @@ async function runResearch(params, send, fetchImpl) {
   const deadline = setTimeout(() => stage.abort(new Error('research time limit')), RESEARCH_STAGE_MS);
   const notes = [];
   let done = 0, failed = 0;
+  const failures = [];
+  const cfg = { model: params.research_model || params.model, tool: tool };
   send('progress', { message: 'Step 1 of 2 \u2014 Researching all ' + categories.length + ' categories at once (up to 2 min)...' });
   await Promise.all(categories.map(async (prompt, i) => {
     await sleep(i * 750); // small stagger to avoid a burst
     try {
-      const cands = await withDeadline(researchCategory(prompt, params, tool, found, send, fetchImpl, stage.signal), RESEARCH_STAGE_MS + 5000, 'research time limit');
+      let cands;
+      for (let tryNo = 0; ; tryNo++) {
+        try {
+          cands = await withDeadline(researchCategory(prompt, params, cfg, found, send, fetchImpl, stage.signal), RESEARCH_STAGE_MS + 5000, 'research time limit');
+          break;
+        } catch (e) {
+          const m = String(e.message || '');
+          if (tryNo >= 2 || stage.signal.aborted) throw e;
+          // Fast research model not available -> use the main model
+          if ((e.status === 404 || /model/i.test(m)) && cfg.model !== params.model) {
+            console.error('[FFF] Research model ' + cfg.model + ' rejected (' + m + '); switching to ' + params.model);
+            cfg.model = params.model;
+            continue;
+          }
+          // Domain list rejected (e.g. by organization settings) -> search without it; the app still rejects off-list outlets
+          if (e.status === 400 && /domain/i.test(m) && cfg.tool.allowed_domains) {
+            console.error('[FFF] Domain list rejected (' + m + '); searching without it');
+            delete cfg.tool.allowed_domains;
+            continue;
+          }
+          throw e;
+        }
+      }
       cands.slice(0, 3).forEach((c) => notes.push(Object.assign({ category: i + 1 }, c)));
     } catch (e) {
       failed++;
+      failures.push({ status: e.status || null, message: String(e.message || 'error') });
       console.error('[FFF] Category ' + (i + 1) + ' failed: ' + e.message);
       send('progress', { message: 'Category ' + (i + 1) + ' skipped: ' + String(e.message || 'error').slice(0, 120) });
     }
@@ -245,8 +270,17 @@ async function runResearch(params, send, fetchImpl) {
     });
   console.log('[FFF] Stage 1: ' + timings.research_sec + 's, ' + found.queries.length + ' searches, ' + notes.length + ' notes, ' + verifiedNotes.length + ' with verified URLs, ' + failed + ' categories failed');
   if (!verifiedNotes.length) {
-    const why = found.queries.length === 0 ? ' No searches ran' + (failed ? ' (' + failed + ' research runs failed)' : '') + '.' : '';
-    throw new Error('Live research found no qualifying stories from approved outlets this week.' + why + ' Please try again in a few minutes.');
+    if (failures.length) {
+      const top = failures[0];
+      const m = top.message;
+      let advice = '';
+      if (/web search is not enabled|web_search.*(disabled|not enabled)/i.test(m)) advice = ' Web search is turned off for your Anthropic account: sign in at platform.claude.com, open Settings \u2192 Capabilities, turn web search on, then try again.';
+      else if (/credit balance|billing|payment/i.test(m)) advice = ' Your Anthropic account needs credits: sign in at platform.claude.com, open Billing, add credits, then try again.';
+      else if (top.status === 401 || /api key|authentication|x-api-key/i.test(m)) advice = ' The server\'s Anthropic API key was rejected: check ANTHROPIC_API_KEY in Render \u2192 fff-proxy \u2192 Environment.';
+      else if (top.status === 429 || /rate limit/i.test(m)) advice = ' Your Anthropic account hit its rate limit. Wait 2 minutes and try again.';
+      throw new Error('Research failed in ' + failures.length + ' of ' + categories.length + ' categories. The AI service said: "' + m.slice(0, 220) + '".' + advice);
+    }
+    throw new Error('Live research ran ' + found.queries.length + ' searches but found no qualifying stories from approved outlets in the last 7 days. Please try again later.');
   }
 
   // ── Stage 2: write the edition from the verified notes only (no tools)
